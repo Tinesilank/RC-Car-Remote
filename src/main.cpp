@@ -1,6 +1,6 @@
 #include <Arduino.h>
 #include <WiFi.h>
-#include <tuple>
+#include <esp_now.h>
 
 #define CONNECTBUTTON 34
 #define BACKWARDDBUTTON 35
@@ -19,16 +19,11 @@
 #define SAFETYBUTTON_DEBOUNCE_MS 50
 #define COMMAND_INTERVAL_MS 50
 #define ENCODER_DEBOUNCE_US 2000
-#define SERVER_CONNECT_TIMEOUT_MS 3000
 
-const char* ssid = "Blobland";
-const char* password = "theresapassword?";
+uint8_t broadcastAddress[] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 
-volatile bool wifiConnected = false;
-volatile bool serverConnected = false;
+volatile bool espNowConnected = false;
 volatile bool connectButtonPressed = false;
-
-WiFiClient client;
 
 volatile int encoderSteps = 0;
 volatile unsigned long lastEncoderEdge = 0;
@@ -46,36 +41,32 @@ unsigned long lastCommandSentAt = 0;
 const char* lastCommand = "";
 bool notConnectedReported = false;
 
-std::tuple<wl_status_t, bool> connectWifi() {
-    client.stop();
-
+bool connectEspNow() {
     WiFi.mode(WIFI_STA);
-    WiFi.begin(ssid, password);
+    WiFi.disconnect();
 
-    unsigned long timeStarted = millis();
-
-    while (WiFi.status() != WL_CONNECTED) {
-        delay(100);
-        unsigned long timePassed = millis() - timeStarted;
-
-        if (timePassed > 10000) {
-            Serial.println("Failed to connect to Blobland");
-            WiFi.disconnect();
-            return std::make_tuple(WL_CONNECT_FAILED, false);
-        }
-
+    esp_err_t result = esp_now_init();
+    if (result != ESP_OK) {
+        Serial.printf("ESP-NOW init failed: 0x%x\n", result);
+        return false;
     }
 
-    wifiConnected = true;
-    Serial.println("Connected to Blobland");
+    esp_now_peer_info_t peer = {};
+    memcpy(peer.peer_addr, broadcastAddress, sizeof(broadcastAddress));
+    peer.channel = 0;
+    peer.ifidx = WIFI_IF_STA;
+    peer.encrypt = false;
 
-    bool connected = client.connect("192.168.4.1", 80, SERVER_CONNECT_TIMEOUT_MS);
-
-    if (connected) {
-        client.setNoDelay(true);
+    result = esp_now_add_peer(&peer);
+    if (result != ESP_OK) {
+        Serial.printf("ESP-NOW peer setup failed: 0x%x\n", result);
+        esp_now_deinit();
+        return false;
     }
 
-    return std::make_tuple(WL_CONNECTED, connected);
+    espNowConnected = true;
+    Serial.println("ESP-NOW ready");
+    return true;
 }
 
 void ledConnectBlink() {
@@ -102,30 +93,12 @@ void ledDisconnectBlink() {
     }
 }
 
-void ledServerConnectBlink() {
+void ledEspNowConnectBlink() {
     for (int i = 0; i < 4; i++) {
         digitalWrite(LED, HIGH);
         delay(125);
         digitalWrite(LED, LOW);
         delay(125);
-    }
-}
-
-void ledServerDisconnectBlink() {
-    for (int i = 0; i < 3; i++) {
-        digitalWrite(LED, HIGH);
-        delay(1000);
-        digitalWrite(LED, LOW);
-        delay(1000);
-    }
-}
-
-void ledServerConnectFailedBlink() {
-    for (int i = 0; i < 2; i++) {
-        digitalWrite(LED, HIGH);
-        delay(250);
-        digitalWrite(LED, LOW);
-        delay(250);
     }
 }
 
@@ -136,8 +109,15 @@ void ledSafetyBlink() {
 }
 
 void sendSignal(const char* signal) {
-    if (client.connected()) {
-        client.println(signal);
+    if (espNowConnected) {
+        esp_err_t result = esp_now_send(
+            broadcastAddress,
+            reinterpret_cast<const uint8_t*>(signal),
+            strlen(signal) + 1);
+
+        if (result != ESP_OK) {
+            Serial.printf("ESP-NOW send failed: 0x%x\n", result);
+        }
     }
     Serial.println(signal);
 }
@@ -252,14 +232,13 @@ void setup() {
 
 void loop() {
     static unsigned long lastDebug = 0;
-if (millis() - lastDebug > 500) {
-    lastDebug = millis();
-    Serial.printf("CONNECT(34)=%d BACK(35)=%d FWD(26)=%d LEFT(25)=%d RIGHT(32)=%d SAFETY(33)=%d SW(13)=%d DT(14)=%d CLK(27)=%d\n",
-        digitalRead(CONNECTBUTTON), digitalRead(BACKWARDDBUTTON), digitalRead(FORWARDBUTTON),
-        digitalRead(LEFTBUTTON), digitalRead(RIGHTBUTTON), digitalRead(SAFETYBUTTON),
-        digitalRead(SW), digitalRead(DT), digitalRead(CLK));
-}
-
+    if (millis() - lastDebug > 500) {
+        lastDebug = millis();
+        Serial.printf("CONNECT(34)=%d BACK(35)=%d FWD(26)=%d LEFT(25)=%d RIGHT(32)=%d SAFETY(33)=%d SW(13)=%d DT(14)=%d CLK(27)=%d\n",
+            digitalRead(CONNECTBUTTON), digitalRead(BACKWARDDBUTTON), digitalRead(FORWARDBUTTON),
+            digitalRead(LEFTBUTTON), digitalRead(RIGHTBUTTON), digitalRead(SAFETYBUTTON),
+            digitalRead(SW), digitalRead(DT), digitalRead(CLK));
+    }
     // Connection button
     int connectButtonReading = digitalRead(CONNECTBUTTON);
     if (connectButtonReading != lastConnectButtonReading) {
@@ -273,12 +252,11 @@ if (millis() - lastDebug > 500) {
     }
 
     if (connectButtonState == LOW && !connectButtonPressed) {
-        if (wifiConnected) {
-            Serial.println("Disconnecting from WiFi");
-            client.stop();
+        if (espNowConnected) {
+            Serial.println("Disconnecting ESP-NOW");
+            esp_now_deinit();
             WiFi.disconnect();
-            wifiConnected = false;
-            serverConnected = false;
+            espNowConnected = false;
             ledDisconnectBlink();
             connectButtonPressed = true;
             return;
@@ -286,73 +264,45 @@ if (millis() - lastDebug > 500) {
         Serial.println("Connect button pressed when not connected");
         connectButtonPressed = true;
 
-        std::tuple<wl_status_t, bool> wifiResult = connectWifi();
-
-        wl_status_t wifiStatus = std::get<0>(wifiResult);
-        bool serverStatus = std::get<1>(wifiResult);
-
-        if (wifiStatus == WL_CONNECT_FAILED) {
+        if (!connectEspNow()) {
             ledConnectFailedBlink();
         }
-        else if (wifiStatus == WL_CONNECTED) {
+        else {
             ledConnectBlink();
-
-            if (serverStatus) {
-                serverConnected = true;
-                ledServerConnectBlink();
-            }
-            else {
-                serverConnected = false;
-                ledServerConnectFailedBlink();
-            }
+            ledEspNowConnectBlink();
         }
     } else if (connectButtonState == HIGH && connectButtonPressed) {
         Serial.println("Connect button released");
         connectButtonPressed = false;
     }
 
-    if (!wifiConnected) {
+    if (!espNowConnected) {
         noInterrupts();
         encoderSteps = 0;
         interrupts();
 
         if (!notConnectedReported) {
-            Serial.println("Not connected to WiFi");
+            Serial.println("ESP-NOW not connected");
             notConnectedReported = true;
         }
         lastCommand = "";
     } else {
         notConnectedReported = false;
 
-        if (WiFi.status() != WL_CONNECTED) {
-            Serial.println("WiFi disconnected");
-            client.stop();
-            wifiConnected = false;
-            serverConnected = false;
-            ledDisconnectBlink();
-        } else if (!client.connected()) {
-            Serial.println("Server disconnected");
-            client.stop();
-            WiFi.disconnect();
-            wifiConnected = false;
-            serverConnected = false;
-            ledServerDisconnectBlink();
-        } else {
-            const char* command = readCommand();
+        const char* command = readCommand();
 
-            if (millis() - lastCommandSentAt >= COMMAND_INTERVAL_MS) {
-                lastCommandSentAt = millis();
-                client.println(command);
-            }
-
-            if (strcmp(command, lastCommand) != 0) {
-                Serial.print("Command: ");
-                Serial.println(command);
-                lastCommand = command;
-            }
-
-            handleEncoder();
-            handleSafetyButton();
+        if (millis() - lastCommandSentAt >= COMMAND_INTERVAL_MS) {
+            lastCommandSentAt = millis();
+            sendSignal(command);
         }
+
+        if (strcmp(command, lastCommand) != 0) {
+            Serial.print("Command: ");
+            Serial.println(command);
+            lastCommand = command;
+        }
+
+        handleEncoder();
+        handleSafetyButton();
     }
 }
